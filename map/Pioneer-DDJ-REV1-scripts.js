@@ -270,8 +270,10 @@ PioneerDDJREV1.alpha = 1.0 / 8;
 PioneerDDJREV1.beta = PioneerDDJREV1.alpha / 32;
 PioneerDDJREV1.nonShiftScratchResolution = 720;
 
-// Multiplier for fast seek through track using SHIFT+JOGWHEEL
-PioneerDDJREV1.fastSeekScale = 50;
+// Jogwheel beatjump search (SHIFT + JOGWHEEL)
+PioneerDDJREV1.jogSearchTicks = [0, 0, 0, 0];
+PioneerDDJREV1.jogSearchTickThreshold = 10;
+PioneerDDJREV1.scratchActiveBeforeShift = [false, false, false, false];
 PioneerDDJREV1.bendScale = 0.8;
 
 PioneerDDJREV1.tempoRangeProfile = "default";
@@ -2244,10 +2246,18 @@ PioneerDDJREV1.Components.Jog = {
             }
         }
     },
-    // ** jogSearch ** - wheel position search when loop adjust active
-    jogSearch: function(channel, value, group) {
+    // ** jogSearch ** - wheel position search (0x26 = rim bend, 0x1F = top beatjump / loop adjust)
+    jogSearch: function(channel, control, value, group) {
         const deckNum = channel + 1;
         let newVal = value - 64;
+
+        // 0x26: SHIFT + Rim (Side) -> Always normal pitch bend, never beatjump
+        if ((control & 0xFF) === 0x26) {
+            engine.setValue(group, "jog", newVal * PioneerDDJREV1.bendScale);
+            return;
+        }
+
+        // 0x1F: SHIFT + Platter (Top)
         const loopEnabled = engine.getValue(group, "loop_enabled");
         if (loopEnabled > 0) {
             if (PioneerDDJREV1.loopAdjustIn[channel]) {
@@ -2261,11 +2271,29 @@ PioneerDDJREV1.Components.Jog = {
                 return;
             }
         }
-        newVal = newVal * PioneerDDJREV1.fastSeekScale;
-        if (engine.isScratching(deckNum)) {
+
+        // Scratch priority: if scratch was already active before pressing SHIFT, keep 1:1 scratch
+        if (PioneerDDJREV1.scratchActiveBeforeShift[channel] && engine.isScratching(deckNum)) {
             engine.scratchTick(deckNum, newVal);
-        } else {
-            engine.setValue(group, "jog", newVal * PioneerDDJREV1.bendScale);
+            return;
+        }
+
+        // Reset accumulator on rotation direction change
+        const currentTicks = PioneerDDJREV1.jogSearchTicks[channel];
+        if ((currentTicks > 0 && newVal < 0) || (currentTicks < 0 && newVal > 0)) {
+            PioneerDDJREV1.jogSearchTicks[channel] = 0;
+        }
+
+        PioneerDDJREV1.jogSearchTicks[channel] += newVal;
+        const threshold = PioneerDDJREV1.jogSearchTickThreshold;
+
+        while (PioneerDDJREV1.jogSearchTicks[channel] >= threshold) {
+            engine.setValue(group, "beatjump_4_forward", 1);
+            PioneerDDJREV1.jogSearchTicks[channel] -= threshold;
+        }
+        while (PioneerDDJREV1.jogSearchTicks[channel] <= -threshold) {
+            engine.setValue(group, "beatjump_4_backward", 1);
+            PioneerDDJREV1.jogSearchTicks[channel] += threshold;
         }
     },
     // ** jogTouch ** - platter touch; enables scratch or search
@@ -2273,6 +2301,7 @@ PioneerDDJREV1.Components.Jog = {
         const deckNum = channel + 1;
         const vinylEnabled = PioneerDDJREV1.vinylMode[channel];
 
+        PioneerDDJREV1.jogSearchTicks[channel] = 0;
         PioneerDDJREV1.jogPlatterTouched[channel] = value !== 0;
 
         if (PioneerDDJREV1.VinylSlipAutoff) {
@@ -2283,7 +2312,10 @@ PioneerDDJREV1.Components.Jog = {
             return;
         }
 
-        if (value !== 0 && vinylEnabled) {
+        // Do not enable scratch when touching the platter if SHIFT is being held for beatjump search
+        const allowScratch = vinylEnabled && (!PioneerDDJREV1.shiftPressed || PioneerDDJREV1.scratchActiveBeforeShift[channel]);
+
+        if (value !== 0 && allowScratch) {
             PioneerDDJREV1.brakeInterruptedByScratch[channel] = !!PioneerDDJREV1.brakingActive[group];
             PioneerDDJREV1.Components.invoke("transport", "cancelActiveBrake", [group]);
             engine.scratchEnable(deckNum, PioneerDDJREV1.nonShiftScratchResolution, 33 + 1 / 3, PioneerDDJREV1.alpha, PioneerDDJREV1.beta);
@@ -2317,6 +2349,14 @@ PioneerDDJREV1.Components.Jog = {
         }
     },
     shiftButton: function(value) {
+        PioneerDDJREV1.jogSearchTicks.fill(0);
+        if (value > 0) {
+            for (let i = 0; i < 4; i++) {
+                PioneerDDJREV1.scratchActiveBeforeShift[i] = engine.isScratching(i + 1);
+            }
+        } else {
+            PioneerDDJREV1.scratchActiveBeforeShift.fill(false);
+        }
         const releasing = PioneerDDJREV1.shiftPressed && !(value > 0);
         const wasShift = PioneerDDJREV1.shiftPressed;
         PioneerDDJREV1.shiftPressed = value > 0;
@@ -2324,6 +2364,7 @@ PioneerDDJREV1.Components.Jog = {
             PioneerDDJREV1.MixxxedModeOnShiftReleased();
         }
     },
+
 };
 
 PioneerDDJREV1.Components.Sampler = {
@@ -5572,8 +5613,8 @@ PioneerDDJREV1.jogTurn = function (channel, control, value, _status, group) {
 };
 
 // Function to handle jog wheel search
-PioneerDDJREV1.jogSearch = function (channel, _control, value, _status, group) {
-    PioneerDDJREV1.Components.invoke("jog", "jogSearch", [channel, value, group]);
+PioneerDDJREV1.jogSearch = function (channel, control, value, _status, group) {
+    PioneerDDJREV1.Components.invoke("jog", "jogSearch", [channel, control, value, group]);
 };
 
 // Function to handle jog wheel touch
